@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "anthropic-proxy",
     platforms: [
-        .macOS(.v15)
+        .macOS(.v15),
     ],
     dependencies: [
         .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.20.0"),
@@ -23,6 +23,9 @@ let package = Package(
                 .product(name: "SotoCore", package: "soto-core"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Configuration", package: "swift-configuration"),
+            ],
+            swiftSettings: [
+                .unsafeFlags(["-Xfrontend", "-disable-reflection-metadata"], .when(platforms: [.macOS]))
             ]
         ),
         .testTarget(

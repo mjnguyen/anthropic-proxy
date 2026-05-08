@@ -65,17 +65,20 @@ private func makeBedrockResponseBody(
     inputTokens: Int = 10,
     outputTokens: Int = 25
 ) -> Data {
+    // Converse API response format
     let json = """
     {
-        "id": "\(id)",
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": "\(text)"}],
-        "model": "anthropic.claude-sonnet-4-5-20250514-v1:0",
-        "stop_reason": "end_turn",
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"text": "\(text)"}]
+            }
+        },
+        "stopReason": "end_turn",
         "usage": {
-            "input_tokens": \(inputTokens),
-            "output_tokens": \(outputTokens)
+            "inputTokens": \(inputTokens),
+            "outputTokens": \(outputTokens),
+            "totalTokens": \(inputTokens + outputTokens)
         }
     }
     """

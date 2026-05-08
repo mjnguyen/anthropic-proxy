@@ -21,14 +21,11 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
     let logger: Logger
 
     func handle(request: Request, context: some RequestContext) async throws -> Response {
-        // 1. Decode request body as loose JSON
-        let bodyBuffer = try await request.body.collect(upTo: 10 * 1024 * 1024) // 10 MB max
+        // 1. Decode request body
+        let bodyBuffer = try await request.body.collect(upTo: 10 * 1024 * 1024)
         let chatRequest: [String: JSONValue]
         do {
-            chatRequest = try JSONDecoder().decode(
-                [String: JSONValue].self,
-                from: bodyBuffer
-            )
+            chatRequest = try JSONDecoder().decode([String: JSONValue].self, from: bodyBuffer)
         } catch {
             return makeOpenAIErrorResponse(
                 status: .badRequest,
@@ -38,7 +35,7 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 2. Early validation
+        // 2. Validate required fields
         let modelString = chatRequest["model"]?.stringValue ?? ""
         guard !modelString.isEmpty else {
             return makeOpenAIErrorResponse(
@@ -48,7 +45,6 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
                 code: "invalid_request"
             )
         }
-
         guard let messages = chatRequest["messages"]?.arrayValue, !messages.isEmpty else {
             return makeOpenAIErrorResponse(
                 status: .badRequest,
@@ -57,6 +53,7 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
                 code: "invalid_request"
             )
         }
+        _ = messages
 
         // 3. Resolve model
         let resolvedModelID: String
@@ -78,7 +75,7 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 3. Translate request
+        // 4. Translate to Converse format
         let translation: RequestTranslation
         do {
             translation = try RequestTranslator().translate(chatRequest, bedrockModelId: resolvedModelID)
@@ -103,13 +100,12 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 4. Encode Bedrock request body
-        let encoder = JSONEncoder()
+        // 5. Encode Converse request body
         let bodyData: Data
         do {
-            bodyData = try encoder.encode(translation.bedrockBody)
+            bodyData = try JSONEncoder().encode(translation.converseBody)
             if logger.logLevel <= .trace, let bodyStr = String(data: bodyData, encoding: .utf8) {
-                logger.trace("Bedrock request body:\n\(bodyStr)")
+                logger.trace("Converse request body:\n\(bodyStr)")
             }
         } catch {
             return makeOpenAIErrorResponse(
@@ -120,7 +116,7 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 5. Build the Bedrock URL
+        // 6. Build Bedrock URL
         let bedrockURLString = "https://\(signingClient.runtimeHost)\(translation.bedrockPath)"
         guard let bedrockURL = URL(string: bedrockURLString) else {
             return makeOpenAIErrorResponse(
@@ -131,8 +127,10 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 6. Sign the request
+        // 7. Sign request
         let bodyBuffer2 = ByteBuffer(data: bodyData)
+        // Converse API uses application/vnd.amazon.eventstream for streaming,
+        // same binary framing as InvokeModel but with different event type names.
         let acceptHeader = translation.isStreaming
             ? "application/vnd.amazon.eventstream"
             : "application/json"
@@ -158,7 +156,6 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 7. Branch: streaming vs non-streaming
         logger.trace(
             "Request translated",
             metadata: [
@@ -172,13 +169,12 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             return await handleStreaming(
                 bedrockURLString: bedrockURLString,
                 signedHeaders: signedHeaders,
-                acceptHeader: acceptHeader,
                 body: bodyBuffer2,
                 translation: translation
             )
         }
 
-        // 8. Send the request to Bedrock (non-streaming)
+        // 8. Send non-streaming request
         var httpRequest = HTTPClientRequest(url: bedrockURLString)
         httpRequest.method = .POST
         httpRequest.headers = signedHeaders
@@ -196,22 +192,15 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 9. Check Bedrock response status
         let responseBody = try await bedrockResponse.body.collect(upTo: 10 * 1024 * 1024)
         guard (200..<300).contains(bedrockResponse.status.code) else {
-            return mapBedrockError(
-                status: bedrockResponse.status,
-                body: responseBody
-            )
+            return mapBedrockError(status: bedrockResponse.status, body: responseBody)
         }
 
-        // 10. Decode Bedrock response
-        let bedrockResult: [String: JSONValue]
+        // 9. Decode Converse response
+        let converseResponse: ConverseResponse
         do {
-            bedrockResult = try JSONDecoder().decode(
-                [String: JSONValue].self,
-                from: responseBody
-            )
+            converseResponse = try JSONDecoder().decode(ConverseResponse.self, from: responseBody)
         } catch {
             return makeOpenAIErrorResponse(
                 status: .internalServerError,
@@ -221,13 +210,9 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
             )
         }
 
-        // 11. Translate response
-        let openAIResponse = ResponseTranslator().translate(
-            bedrockResult,
-            originalModel: translation.originalModel
-        )
+        // 10. Translate and return
+        let openAIResponse = ResponseTranslator().translate(converseResponse, originalModel: translation.originalModel)
 
-        // 12. Encode and return
         let responseEncoder = JSONEncoder()
         responseEncoder.outputFormatting = .sortedKeys
         let responseData: Data
@@ -254,11 +239,9 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
     private func handleStreaming(
         bedrockURLString: String,
         signedHeaders: HTTPHeaders,
-        acceptHeader: String,
         body: ByteBuffer,
         translation: RequestTranslation
     ) async -> Response {
-        // 1. Send the request to Bedrock
         var httpRequest = HTTPClientRequest(url: bedrockURLString)
         httpRequest.method = .POST
         httpRequest.headers = signedHeaders
@@ -266,10 +249,9 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
 
         let bedrockResponse: HTTPClientResponse
         do {
-            logger.trace("Sending streaming request to Bedrock...")
+            logger.trace("Sending Converse streaming request to Bedrock...")
             bedrockResponse = try await httpClient.execute(httpRequest, timeout: requestTimeout)
         } catch {
-            logger.trace("Failed to reach Bedrock: \(error)")
             return makeOpenAIErrorResponse(
                 status: .internalServerError,
                 message: "Failed to reach Bedrock: \(error.localizedDescription)",
@@ -280,21 +262,11 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
 
         logger.trace("Bedrock streaming response", metadata: ["status": "\(bedrockResponse.status.code)"])
 
-        // 2. Check Bedrock response status; if not 2xx, collect body and return error
         guard (200..<300).contains(bedrockResponse.status.code) else {
             let errorBody = try? await bedrockResponse.body.collect(upTo: 10 * 1024 * 1024)
-            if let errorBody, let bodyStr = errorBody.getString(at: errorBody.readerIndex, length: errorBody.readableBytes) {
-                logger.trace("Bedrock error body: \(bodyStr)")
-            }
-            return mapBedrockError(
-                status: bedrockResponse.status,
-                body: errorBody
-            )
+            return mapBedrockError(status: bedrockResponse.status, body: errorBody)
         }
 
-        logger.trace("Bedrock streaming response OK, starting SSE pipeline")
-
-        // 3. Build the streaming response.
         let sseEncoder = OpenAISSEEncoder(
             originalModel: translation.originalModel,
             includeUsage: translation.includeUsage
@@ -313,9 +285,7 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
                         try await Task.sleep(for: heartbeatInterval)
                         continuation.yield(heartbeatComment)
                     }
-                } catch {
-                    // CancellationError is expected
-                }
+                } catch {}
             }
 
             do {
@@ -329,10 +299,7 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
                         receivedFirstChunk = true
                     }
 
-                    let event = try JSONDecoder().decode(
-                        [String: JSONValue].self,
-                        from: jsonData
-                    )
+                    let event = try JSONDecoder().decode([String: JSONValue].self, from: jsonData)
                     let sseLines = sseEncoder.encode(event, state: &state)
                     for line in sseLines {
                         continuation.yield(ByteBuffer(string: line))
@@ -365,65 +332,26 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
         )
     }
 
-    // MARK: - Bedrock Error Mapping
+    // MARK: - Error Mapping
 
-    func mapBedrockError(
-        status: HTTPResponseStatus,
-        body: ByteBuffer?
-    ) -> Response {
+    func mapBedrockError(status: HTTPResponseStatus, body: ByteBuffer?) -> Response {
         let message = extractBedrockErrorMessage(from: body)
-
         switch status.code {
         case 400:
-            return makeOpenAIErrorResponse(
-                status: .badRequest,
-                message: message ?? "Bad request to Bedrock.",
-                type: "invalid_request_error",
-                code: "invalid_request"
-            )
+            return makeOpenAIErrorResponse(status: .badRequest, message: message ?? "Bad request to Bedrock.", type: "invalid_request_error", code: "invalid_request")
         case 403:
-            return makeOpenAIErrorResponse(
-                status: .internalServerError,
-                message: message ?? "Access denied by Bedrock.",
-                type: "server_error",
-                code: "server_error"
-            )
+            return makeOpenAIErrorResponse(status: .internalServerError, message: message ?? "Access denied by Bedrock.", type: "server_error", code: "server_error")
         case 404:
-            return makeOpenAIErrorResponse(
-                status: .notFound,
-                message: message ?? "Model not found in Bedrock.",
-                type: "invalid_request_error",
-                code: "model_not_found"
-            )
+            return makeOpenAIErrorResponse(status: .notFound, message: message ?? "Model not found in Bedrock.", type: "invalid_request_error", code: "model_not_found")
         case 408:
-            return makeOpenAIErrorResponse(
-                status: .requestTimeout,
-                message: message ?? "Request to Bedrock timed out.",
-                type: "server_error",
-                code: "timeout"
-            )
+            return makeOpenAIErrorResponse(status: .requestTimeout, message: message ?? "Request to Bedrock timed out.", type: "server_error", code: "timeout")
         case 429:
-            return makeOpenAIErrorResponse(
-                status: .tooManyRequests,
-                message: message ?? "Rate limit exceeded on Bedrock.",
-                type: "rate_limit_error",
-                code: "rate_limit_exceeded"
-            )
+            return makeOpenAIErrorResponse(status: .tooManyRequests, message: message ?? "Rate limit exceeded on Bedrock.", type: "rate_limit_error", code: "rate_limit_exceeded")
         default:
             if (500..<600).contains(status.code) {
-                return makeOpenAIErrorResponse(
-                    status: .internalServerError,
-                    message: message ?? "Bedrock returned a server error (\(status.code)).",
-                    type: "server_error",
-                    code: "server_error"
-                )
+                return makeOpenAIErrorResponse(status: .internalServerError, message: message ?? "Bedrock returned a server error (\(status.code)).", type: "server_error", code: "server_error")
             }
-            return makeOpenAIErrorResponse(
-                status: .internalServerError,
-                message: message ?? "Unexpected Bedrock error (\(status.code)).",
-                type: "server_error",
-                code: "server_error"
-            )
+            return makeOpenAIErrorResponse(status: .internalServerError, message: message ?? "Unexpected Bedrock error (\(status.code)).", type: "server_error", code: "server_error")
         }
     }
 
@@ -435,22 +363,14 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
         type: String,
         code: String
     ) -> Response {
-        let error = OpenAIErrorResponse(
-            error: OpenAIError(
-                message: message,
-                type: type,
-                code: code
-            )
-        )
+        let error = OpenAIErrorResponse(error: OpenAIError(message: message, type: type, code: code))
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(error) else {
             return Response(
                 status: status,
                 headers: [.contentType: "application/json"],
-                body: .init(byteBuffer: ByteBuffer(
-                    string: #"{"error":{"message":"Internal error","type":"server_error","code":"server_error"}}"#
-                ))
+                body: .init(byteBuffer: ByteBuffer(string: #"{"error":{"message":"Internal error","type":"server_error","code":"server_error"}}"#))
             )
         }
         return Response(
@@ -462,22 +382,17 @@ struct ChatCompletionsHandler<Signer: RequestSigning, Client: HTTPRequestSending
 
     private func extractBedrockErrorMessage(from body: ByteBuffer?) -> String? {
         guard let body, body.readableBytes > 0 else { return nil }
-
-        guard let decoded = try? JSONDecoder().decode(BedrockErrorBody.self, from: body) else {
-            return nil
-        }
+        guard let decoded = try? JSONDecoder().decode(BedrockErrorBody.self, from: body) else { return nil }
         return decoded.message
     }
 }
 
 private struct BedrockErrorBody: Decodable {
     var message: String?
-
     private enum CodingKeys: String, CodingKey {
         case message
         case uppercaseMessage = "Message"
     }
-
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         message = try container.decodeIfPresent(String.self, forKey: .message)

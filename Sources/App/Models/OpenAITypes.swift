@@ -174,9 +174,11 @@ struct Model: Codable, Sendable {
     var object: String
     var created: Int
     var ownedBy: String
+    var name: String?
+    var status: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, object, created
+        case id, object, created, name, status
         case ownedBy = "owned_by"
     }
 }

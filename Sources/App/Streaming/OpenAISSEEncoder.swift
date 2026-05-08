@@ -12,6 +12,7 @@ struct StreamState: Sendable {
     var outputTokens: Int = 0
     var toolCallIndex: Int = 0
     var currentBlockIsToolUse: Bool = false
+    var finished: Bool = false
 }
 
 struct OpenAISSEEncoder: Sendable {
@@ -20,72 +21,63 @@ struct OpenAISSEEncoder: Sendable {
 
     var doneSignal: String { "data: [DONE]\n\n" }
 
-    /// Dispatches a Bedrock streaming event to the appropriate handler based on its `type` field.
+    /// Dispatches a Bedrock Converse streaming event.
     ///
-    /// Each Bedrock event (e.g. `message_start`, `content_block_delta`) is translated into
-    /// zero or more OpenAI SSE `data:` lines. The caller accumulates state across calls
-    /// via the `state` parameter.
-    ///
-    /// - Parameters:
-    ///   - event: A single Bedrock event stream payload decoded as a JSON dictionary.
-    ///   - state: Mutable streaming state tracking the current message ID, token counts, and tool call index.
-    /// - Returns: An array of SSE-formatted strings ready to write to the response body.
+    /// After EventStreamParser wraps Converse events, the dict is keyed by event type name:
+    ///   {"messageStart":      {"role": "assistant"}}
+    ///   {"contentBlockStart": {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId":"t1","name":"fn"}}}}
+    ///   {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}}
+    ///   {"contentBlockStop":  {"contentBlockIndex": 0}}
+    ///   {"messageStop":       {"stopReason": "end_turn"}}
+    ///   {"metadata":          {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}}}
     func encode(_ event: [String: JSONValue], state: inout StreamState) -> [String] {
-        switch event["type"]?.stringValue {
-        case "message_start":
-            return encodeMessageStart(event, state: &state)
-        case "content_block_start":
-            return encodeContentBlockStart(event, state: &state)
-        case "content_block_delta":
-            return encodeContentBlockDelta(event, state: &state)
-        case "content_block_stop":
-            return encodeContentBlockStop(state: &state)
-        case "message_delta":
-            return encodeMessageDelta(event, state: &state)
-        case "message_stop":
-            return encodeMessageStop(state: &state)
-        default:
-            return []
+        if let inner = event["messageStart"] {
+            return encodeMessageStart(inner, state: &state)
         }
+        if let inner = event["contentBlockStart"] {
+            return encodeContentBlockStart(inner, state: &state)
+        }
+        if let inner = event["contentBlockDelta"] {
+            return encodeContentBlockDelta(inner, state: &state)
+        }
+        if event["contentBlockStop"] != nil {
+            return encodeContentBlockStop(state: &state)
+        }
+        if let inner = event["messageStop"] {
+            return encodeMessageStop(inner, state: &state)
+        }
+        if let inner = event["metadata"] {
+            return encodeMetadata(inner, state: &state)
+        }
+        return []
     }
 
     // MARK: - Event Handlers
 
-    /// Handles `message_start`: initializes stream state and emits the opening SSE chunk with an empty assistant delta.
     private func encodeMessageStart(
-        _ event: [String: JSONValue],
+        _ event: JSONValue,
         state: inout StreamState
     ) -> [String] {
-        let message = event["message"]
-
-        state.id = "chatcmpl-\(message?["id"]?.stringValue ?? UUID().uuidString)"
+        state.id = "chatcmpl-\(UUID().uuidString)"
         state.model = originalModel
         state.created = Int(Date().timeIntervalSince1970)
-        state.inputTokens = message?["usage"]?["input_tokens"]?.intValue ?? 0
 
         let choice = Choice(
             index: 0,
             delta: ChatMessage(role: "assistant", content: .string("")),
             finishReason: nil
         )
-
         return [makeChunk(state: state, choices: [choice])]
     }
 
-    /// Handles `content_block_start`: emits a tool-call header chunk when a `tool_use` block begins.
     private func encodeContentBlockStart(
-        _ event: [String: JSONValue],
+        _ event: JSONValue,
         state: inout StreamState
     ) -> [String] {
-        let contentBlock = event["content_block"]
-        let blockType = contentBlock?["type"]?.stringValue
-
-        switch blockType {
-        case "tool_use":
+        if let toolUse = event["start"]?["toolUse"] {
             state.currentBlockIsToolUse = true
-
-            let id = contentBlock?["id"]?.stringValue ?? ""
-            let name = contentBlock?["name"]?.stringValue ?? ""
+            let id = toolUse["toolUseId"]?.stringValue ?? ""
+            let name = toolUse["name"]?.stringValue ?? ""
 
             let streamingToolCall = StreamingToolCall(
                 index: state.toolCallIndex,
@@ -93,64 +85,50 @@ struct OpenAISSEEncoder: Sendable {
                 type: "function",
                 function: StreamingFunctionCall(name: name, arguments: "")
             )
-
             let choice = Choice(
                 index: 0,
-                delta: ChatMessage(
-                    role: "assistant",
-                    streamingToolCalls: [streamingToolCall]
-                ),
+                delta: ChatMessage(role: "assistant", streamingToolCalls: [streamingToolCall]),
                 finishReason: nil
             )
-
             return [makeChunk(state: state, choices: [choice])]
-
-        default:
-            state.currentBlockIsToolUse = false
-            return []
         }
+
+        state.currentBlockIsToolUse = false
+        return []
     }
 
-    /// Handles `content_block_delta`: emits text or tool-call argument fragments as SSE chunks.
     private func encodeContentBlockDelta(
-        _ event: [String: JSONValue],
+        _ event: JSONValue,
         state: inout StreamState
     ) -> [String] {
         let delta = event["delta"]
-        let deltaType = delta?["type"]?.stringValue
 
-        switch deltaType {
-        case "text_delta":
-            let text = delta?["text"]?.stringValue ?? ""
+        if let text = delta?["text"]?.stringValue {
             let choice = Choice(
                 index: 0,
                 delta: ChatMessage(role: "assistant", content: .string(text)),
                 finishReason: nil
             )
             return [makeChunk(state: state, choices: [choice])]
+        }
 
-        case "input_json_delta":
-            let json = delta?["partial_json"]?.stringValue ?? ""
+        // Tool input streaming: delta.toolUse.input is a partial JSON string fragment
+        if let json = delta?["toolUse"]?["input"]?.stringValue {
             let streamingToolCall = StreamingToolCall(
                 index: state.toolCallIndex,
                 function: StreamingFunctionCall(arguments: json)
             )
             let choice = Choice(
                 index: 0,
-                delta: ChatMessage(
-                    role: "assistant",
-                    streamingToolCalls: [streamingToolCall]
-                ),
+                delta: ChatMessage(role: "assistant", streamingToolCalls: [streamingToolCall]),
                 finishReason: nil
             )
             return [makeChunk(state: state, choices: [choice])]
-
-        default:
-            return []
         }
+
+        return []
     }
 
-    /// Handles `content_block_stop`: advances the tool call index when a `tool_use` block ends.
     private func encodeContentBlockStop(state: inout StreamState) -> [String] {
         if state.currentBlockIsToolUse {
             state.toolCallIndex += 1
@@ -159,19 +137,14 @@ struct OpenAISSEEncoder: Sendable {
         return []
     }
 
-    /// Handles `message_delta`: emits the finish reason and records output token count.
-    private func encodeMessageDelta(
-        _ event: [String: JSONValue],
+    /// Handles `messageStop`: emits the finish_reason chunk.
+    /// Usage arrives separately in `metadata`, so we emit [DONE] only after metadata (or immediately if includeUsage is false).
+    private func encodeMessageStop(
+        _ event: JSONValue,
         state: inout StreamState
     ) -> [String] {
-        let delta = event["delta"]
-        let usage = event["usage"]
-
-        if let outputTokens = usage?["output_tokens"]?.intValue {
-            state.outputTokens = outputTokens
-        }
-
-        let finishReason = ResponseTranslator().mapFinishReason(delta?["stop_reason"]?.stringValue)
+        let stopReason = event["stopReason"]?.stringValue
+        let finishReason = mapFinishReason(stopReason)
 
         let choice = Choice(
             index: 0,
@@ -179,30 +152,50 @@ struct OpenAISSEEncoder: Sendable {
             finishReason: finishReason
         )
 
-        return [makeChunk(state: state, choices: [choice])]
-    }
+        state.finished = true
+        var lines = [makeChunk(state: state, choices: [choice])]
 
-    /// Handles `message_stop`: emits a final usage chunk (if requested) followed by the `[DONE]` sentinel.
-    private func encodeMessageStop(state: inout StreamState) -> [String] {
-        var lines: [String] = []
-
-        if includeUsage {
-            let totalTokens = state.inputTokens + state.outputTokens
-            let usage = Usage(
-                promptTokens: state.inputTokens,
-                completionTokens: state.outputTokens,
-                totalTokens: totalTokens
-            )
-            lines.append(makeChunk(state: state, choices: [], usage: usage))
+        if !includeUsage {
+            lines.append(doneSignal)
         }
-
-        lines.append(doneSignal)
         return lines
     }
 
-    // MARK: - Chunk Builder
+    /// Handles `metadata`: carries token usage after messageStop.
+    private func encodeMetadata(
+        _ event: JSONValue,
+        state: inout StreamState
+    ) -> [String] {
+        if let usage = event["usage"] {
+            state.inputTokens = usage["inputTokens"]?.intValue ?? state.inputTokens
+            state.outputTokens = usage["outputTokens"]?.intValue ?? state.outputTokens
+        }
 
-    /// Serializes a ``ChatCompletionResponse`` chunk into an SSE `data:` line.
+        // Only emit here when includeUsage=true; otherwise [DONE] was already emitted by messageStop.
+        guard state.finished, includeUsage else { return [] }
+
+        let total = state.inputTokens + state.outputTokens
+        let usage = Usage(
+            promptTokens: state.inputTokens,
+            completionTokens: state.outputTokens,
+            totalTokens: total
+        )
+        return [makeChunk(state: state, choices: [], usage: usage), doneSignal]
+    }
+
+    // MARK: - Helpers
+
+    private func mapFinishReason(_ stopReason: String?) -> String? {
+        guard let stopReason else { return nil }
+        switch stopReason {
+        case "end_turn":       return "stop"
+        case "max_tokens":     return "length"
+        case "tool_use":       return "tool_calls"
+        case "stop_sequence":  return "stop"
+        default:               return stopReason
+        }
+    }
+
     private func makeChunk(
         state: StreamState,
         choices: [Choice],

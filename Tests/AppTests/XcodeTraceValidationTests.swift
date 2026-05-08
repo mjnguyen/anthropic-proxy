@@ -30,20 +30,27 @@ struct XcodeTraceValidationTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: "anthropic.claude-opus-4-6-v1:0")
 
-        #expect(result.bedrockBody.system == "You are a helpful coding assistant integrated into Xcode.")
-        #expect(result.bedrockBody.messages.count == 1)
+        // System blocks
+        let system = try #require(result.converseBody.system)
+        #expect(system.count == 1)
+        #expect(system[0].text == "You are a helpful coding assistant integrated into Xcode.")
 
-        let userMessage = result.bedrockBody.messages[0]
+        // Messages (system filtered out)
+        #expect(result.converseBody.messages.count == 1)
+        let userMessage = result.converseBody.messages[0]
         #expect(userMessage.role == "user")
-        let expectedContent = AnthropicContent.blocks([.text(TextBlock(text: "Explain this code."))])
-        #expect(userMessage.content == expectedContent)
+        #expect(userMessage.content == [ConverseContentBlock.text("Explain this code.")])
 
-        #expect(result.bedrockBody.anthropicVersion == "bedrock-2023-05-31")
-        #expect(result.bedrockBody.maxTokens == 8192)
-        #expect(result.bedrockBody.tools == nil)
+        // Inference config defaults
+        #expect(result.converseBody.inferenceConfig?.maxTokens == 8192)
+
+        // Empty tools → no toolConfig
+        #expect(result.converseBody.toolConfig == nil)
+
+        // Path
         #expect(result.bedrockPath.contains("anthropic.claude-opus-4-6-v1:0"))
         #expect(result.isStreaming == true)
-        #expect(result.bedrockPath.hasSuffix("/invoke-with-response-stream"))
+        #expect(result.bedrockPath.hasSuffix("/converse-stream"))
         #expect(result.includeUsage == true)
         #expect(result.originalModel == "anthropic/claude-opus-4.6")
     }

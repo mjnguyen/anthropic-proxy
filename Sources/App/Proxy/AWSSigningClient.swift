@@ -44,12 +44,22 @@ struct AWSSigningClient: Sendable {
         self.logger = logger
 
         let resolvedProfile = profile ?? "default"
-        let credentialProvider: CredentialProviderFactory = .selector(
+
+        let credentialProvider: CredentialProviderFactory
+        #if os(macOS) || os(Linux)
+        credentialProvider = .selector(
             .environment,
             .configFile(profile: resolvedProfile),
             .sso(profileName: resolvedProfile),
             .login(profileName: resolvedProfile)
         )
+        #else
+        credentialProvider = .selector(
+            .environment,
+            .configFile(profile: resolvedProfile),
+            .sso(profileName: resolvedProfile)
+        )
+        #endif
 
         self.awsClient = AWSClient(
             credentialProvider: credentialProvider,

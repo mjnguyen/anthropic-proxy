@@ -60,31 +60,37 @@ struct EventStreamParser: Sendable {
             throw EventStreamError(exceptionType: exceptionType, message: errorMessage)
         }
 
-        // 9. If :event-type is "chunk", decode payload as EventStreamPayload
         let eventType = headers[":event-type"]
-        guard eventType == "chunk" else {
-            return nil
-        }
 
         guard let payload = payloadBytes, payload.readableBytes > 0 else {
             return nil
         }
-
         let payloadData = Data(payload.readableBytesView)
 
-        let decoder = JSONDecoder()
-        let eventStreamPayload = try decoder.decode(EventStreamPayload.self, from: payloadData)
-
-        // 10. Base64-decode the bytes field to get the Anthropic event JSON
-        guard let decodedData = Data(base64Encoded: eventStreamPayload.bytes) else {
-            throw EventStreamError(
-                exceptionType: nil,
-                message: "Failed to base64-decode bytes field from EventStream payload"
-            )
+        // Legacy InvokeModel path: ":event-type: chunk" with base64-wrapped JSON payload.
+        if eventType == "chunk" {
+            let eventStreamPayload = try JSONDecoder().decode(EventStreamPayload.self, from: payloadData)
+            guard let decodedData = Data(base64Encoded: eventStreamPayload.bytes) else {
+                throw EventStreamError(
+                    exceptionType: nil,
+                    message: "Failed to base64-decode bytes field from EventStream payload"
+                )
+            }
+            return decodedData
         }
 
-        // 11. Return the decoded bytes as Data
-        return decodedData
+        // Converse API path: event type is the Smithy shape name (messageStart,
+        // contentBlockDelta, messageStop, metadata, etc.) and the payload is raw JSON.
+        // Wrap the payload under the event-type key so callers can dispatch on it:
+        //   {"messageStart": {"role": "assistant"}}
+        //   {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Hi"}}}
+        //   {"messageStop": {"stopReason": "end_turn"}}
+        guard let name = eventType, !name.isEmpty else { return nil }
+        guard let payloadJSON = try? JSONDecoder().decode(JSONValue.self, from: payloadData) else {
+            return nil
+        }
+        let wrapped = JSONValue.object([name: payloadJSON])
+        return try? JSONEncoder().encode(wrapped)
     }
 
     func parse<S: AsyncSequence & Sendable>(

@@ -12,10 +12,10 @@ struct ProxyCommand: AsyncParsableCommand {
     )
 
     @Option(name: .long, help: "Hostname to listen on")
-    var hostname: String = "127.0.0.1"
+    var hostname: String?
 
     @Option(name: .long, help: "Port to listen on")
-    var port: Int = 8080
+    var port: Int?
 
     @Option(name: .long, help: "AWS profile name from ~/.aws/config")
     var awsProfile: String?

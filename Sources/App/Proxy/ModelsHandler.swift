@@ -10,12 +10,15 @@ import Logging
 import NIOCore
 import NIOHTTP1
 
+/// Cross-region prefixes used by SYSTEM_DEFINED inference profiles.
+/// Matches the JS proxy's `/^(us|eu|ap)\./` regex.
+private let crossRegionPrefixes = ["us.", "eu.", "ap."]
+
 // MARK: - Model Cache
 
 actor ModelCache {
     private var cachedModels: [Model]?
     private var idMapping: [String: String]?
-    private var inferenceProfileMapping: [String: String]?
     private var lastFetch: Date?
     private let ttl: TimeInterval
 
@@ -23,7 +26,7 @@ actor ModelCache {
         self.ttl = ttl
     }
 
-    func get() -> (models: [Model], mapping: [String: String], inferenceProfiles: [String: String])? {
+    func get() -> (models: [Model], mapping: [String: String])? {
         guard let models = cachedModels,
               let mapping = idMapping,
               let lastFetch,
@@ -31,13 +34,12 @@ actor ModelCache {
         else {
             return nil
         }
-        return (models, mapping, inferenceProfileMapping ?? [:])
+        return (models, mapping)
     }
 
-    func set(_ models: [Model], mapping: [String: String], inferenceProfiles: [String: String]) {
+    func set(_ models: [Model], mapping: [String: String]) {
         cachedModels = models
         idMapping = mapping
-        inferenceProfileMapping = inferenceProfiles
         lastFetch = Date()
     }
 }
@@ -57,67 +59,42 @@ struct ModelsHandler<Signer: RequestSigning, Client: HTTPRequestSending>: Sendab
             return cached.models
         }
 
-        let urlString = "https://\(signingClient.controlPlaneHost)/foundation-models?byProvider=Anthropic"
-        guard let url = URL(string: urlString) else {
-            throw ModelError.invalidURL(urlString)
-        }
-
-        logger.trace("Fetching models from Bedrock", metadata: ["url": "\(urlString)"])
-
-        var request = HTTPClientRequest(url: urlString)
-        request.method = .GET
-        request.headers.add(name: "Accept", value: "application/json")
-
-        let signedHeaders = try await signingClient.signRequest(
-            url: url,
-            method: .GET,
-            headers: request.headers,
-            body: nil
-        )
-        request.headers = signedHeaders
-
-        let response = try await httpClient.execute(request, timeout: requestTimeout)
-
-        logger.trace("Bedrock ListFoundationModels response", metadata: ["status": "\(response.status.code)"])
-
-        guard (200..<300).contains(response.status.code) else {
-            let errorBody = try? await response.body.collect(upTo: 1024 * 1024)
-            if let errorBody, let bodyStr = errorBody.getString(at: errorBody.readerIndex, length: errorBody.readableBytes) {
-                logger.trace("Bedrock error body: \(bodyStr)")
-            }
-            throw ModelError.bedrockRequestFailed(Int(response.status.code))
-        }
-
-        let body = try await response.body.collect(upTo: 1024 * 1024)
-        let decoded = try JSONDecoder().decode(ListFoundationModelsResponse.self, from: body)
-
-        let activeSummaries = decoded.modelSummaries.filter {
-            $0.modelLifecycle?.status == "ACTIVE"
-        }
+        // Primary: SYSTEM_DEFINED cross-region inference profiles (matches JS proxy)
+        let profiles = await fetchSystemDefinedInferenceProfiles()
 
         var models: [Model] = []
         var mapping: [String: String] = [:]
+        var seen = Set<String>()
 
-        for summary in activeSummaries {
-            let openAIId = translateModelId(summary.modelId)
-            let created = extractCreatedTimestamp(from: summary.modelId)
-            let ownedBy = summary.providerName.lowercased()
+        for profile in profiles {
+            let profileId = profile.inferenceProfileId
 
+            // Filter to cross-region prefixes (us./eu./ap.) — mirrors the JS regex
+            guard crossRegionPrefixes.contains(where: { profileId.hasPrefix($0) }) else { continue }
+            guard !seen.contains(profileId) else { continue }
+            seen.insert(profileId)
+
+            let ownedBy = profileId.components(separatedBy: ".").dropFirst().first ?? "anthropic"
             let model = Model(
-                id: openAIId,
+                id: profileId,
                 object: "model",
-                created: created,
-                ownedBy: ownedBy
+                created: 1_700_000_000,
+                ownedBy: ownedBy,
+                name: profile.inferenceProfileName,
+                status: profile.status
             )
             models.append(model)
-            mapping[openAIId] = summary.modelId
+            mapping[profileId] = profileId
         }
 
-        // Also fetch inference profiles (best-effort, returns empty on failure)
-        let inferenceProfiles = await fetchInferenceProfiles()
+        logger.debug("Fetched \(models.count) SYSTEM_DEFINED cross-region inference profile models")
 
-        models.sort { $0.created > $1.created }
-        await cache.set(models, mapping: mapping, inferenceProfiles: inferenceProfiles)
+        if models.isEmpty {
+            logger.warning("No SYSTEM_DEFINED inference profiles found, falling back to ListFoundationModels")
+            return try await fetchFoundationModels()
+        }
+
+        await cache.set(models, mapping: mapping)
         return models
     }
 
@@ -127,47 +104,32 @@ struct ModelsHandler<Signer: RequestSigning, Client: HTTPRequestSending>: Sendab
             input = String(input.dropFirst("anthropic/".count))
         }
 
-        // Ensure cache is populated (at most one fetch).
-        // Uses try? because raw Bedrock IDs (anthropic.*) don't need the cache to resolve —
-        // it's only needed for inference profile lookup, which is best-effort.
         if await cache.get() == nil {
             _ = try? await fetchModels()
         }
 
-        // Resolve bedrockId — works even without cache for raw Bedrock IDs
-        let bedrockId: String
-        if input.contains("anthropic.") {
-            bedrockId = input
-        } else {
-            guard let cached = await cache.get() else {
-                throw ModelError.modelNotFound(clientModel)
-            }
-            if let id = cached.mapping[input] {
-                bedrockId = id
-            } else {
-                let normalized = input.replacingOccurrences(of: ".", with: "-")
-                guard let id = cached.models.first(where: { $0.id.hasPrefix(normalized) })
-                    .flatMap({ cached.mapping[$0.id] }) else {
-                    throw ModelError.modelNotFound(clientModel)
-                }
-                bedrockId = id
-            }
+        if input.contains("anthropic.") || crossRegionPrefixes.contains(where: { input.hasPrefix($0) }) {
+            return input
         }
 
-        // Prefer inference profile when available (required for some newer models)
-        if let cached = await cache.get(),
-           let profileId = cached.inferenceProfiles[bedrockId] {
-            logger.trace(
-                "Using inference profile",
-                metadata: [
-                    "modelId": "\(bedrockId)",
-                    "profileId": "\(profileId)",
-                ]
-            )
-            return profileId
+        guard let cached = await cache.get() else {
+            throw ModelError.modelNotFound(clientModel)
         }
 
-        return bedrockId
+        if let id = cached.mapping[input] {
+            return id
+        }
+
+        if let match = cached.models.first(where: { $0.id.contains(input) }) {
+            return cached.mapping[match.id] ?? match.id
+        }
+
+        let normalized = input.replacingOccurrences(of: ".", with: "-")
+        if let match = cached.models.first(where: { $0.id.contains(normalized) }) {
+            return cached.mapping[match.id] ?? match.id
+        }
+
+        throw ModelError.modelNotFound(clientModel)
     }
 
     // MARK: - Route Handlers
@@ -216,59 +178,170 @@ struct ModelsHandler<Signer: RequestSigning, Client: HTTPRequestSending>: Sendab
         )
     }
 
-    // MARK: - Inference Profiles
+    // MARK: - Fetch SYSTEM_DEFINED Inference Profiles (paginated)
 
-    private func fetchInferenceProfiles() async -> [String: String] {
-        let urlString = "https://\(signingClient.controlPlaneHost)/inference-profiles?maxResults=1000&typeEquals=SYSTEM_DEFINED"
-        guard let url = URL(string: urlString) else { return [:] }
+    private func fetchSystemDefinedInferenceProfiles() async -> [InferenceProfileSummary] {
+        var allProfiles: [InferenceProfileSummary] = []
+        var nextToken: String? = nil
 
-        logger.trace("Fetching inference profiles from Bedrock", metadata: ["url": "\(urlString)"])
+        repeat {
+            // Build URL using URLComponents with percentEncodedQueryItems.
+            // This gives us full control over encoding — we encode the token value
+            // ourselves once, and URLComponents passes it through verbatim without
+            // re-encoding. SotoSignerV4 then signs the URL exactly as constructed.
+            //
+            // Params in ASCII-sorted order as required by SigV4: maxResults < nextToken < typeEquals
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = signingClient.controlPlaneHost
+            components.path = "/inference-profiles"
+
+            // Encode a single query value: encode everything except unreserved chars.
+            // This matches SigV4's own encoding rules for query string values.
+            let unreserved = CharacterSet.alphanumerics.union(.init(charactersIn: "-._~"))
+            func encodeValue(_ s: String) -> String {
+                s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
+            }
+
+            var encodedItems: [String] = [
+                "maxResults=100",
+            ]
+            if let token = nextToken {
+                encodedItems.append("nextToken=\(encodeValue(token))")
+            }
+            encodedItems.append("typeEquals=SYSTEM_DEFINED")
+
+            // percentEncodedQuery bypasses URLComponents' own encoding entirely
+            components.percentEncodedQuery = encodedItems.joined(separator: "&")
+
+            guard let url = components.url else {
+                logger.warning("Failed to build inference profiles URL")
+                break
+            }
+
+            logger.trace("Fetching inference profiles", metadata: ["url": "\(url.absoluteString)"])
+
+            var headers = HTTPHeaders()
+            headers.add(name: "Host", value: signingClient.controlPlaneHost)
+            headers.add(name: "Accept", value: "application/json")
+
+            let signedHeaders: HTTPHeaders
+            do {
+                signedHeaders = try await signingClient.signRequest(
+                    url: url,
+                    method: .GET,
+                    headers: headers,
+                    body: nil
+                )
+            } catch {
+                logger.warning("Failed to sign inference profiles request: \(error)")
+                break
+            }
+
+            var request = HTTPClientRequest(url: url.absoluteString)
+            request.method = .GET
+            request.headers = signedHeaders
+
+            let response: HTTPClientResponse
+            let body: ByteBuffer
+            do {
+                response = try await httpClient.execute(request, timeout: requestTimeout)
+                body = try await response.body.collect(upTo: 2 * 1024 * 1024)
+            } catch {
+                logger.warning("HTTP request for inference profiles failed: \(error)")
+                break
+            }
+
+            let statusCode = response.status.code
+            if let bodyStr = body.getString(at: body.readerIndex, length: body.readableBytes) {
+                logger.debug(
+                    "Inference profiles raw response",
+                    metadata: [
+                        "status": "\(statusCode)",
+                        "body": "\(bodyStr.prefix(500))",
+                    ]
+                )
+            }
+
+            guard (200..<300).contains(statusCode) else {
+                logger.warning("Bedrock returned non-2xx for inference profiles", metadata: ["status": "\(statusCode)"])
+                break
+            }
+
+            do {
+                let decoded = try JSONDecoder().decode(ListInferenceProfilesResponse.self, from: body)
+                logger.trace(
+                    "Fetched inference profiles page",
+                    metadata: [
+                        "count": "\(decoded.inferenceProfileSummaries.count)",
+                        "hasNextToken": "\(decoded.nextToken != nil)",
+                    ]
+                )
+                allProfiles.append(contentsOf: decoded.inferenceProfileSummaries)
+                nextToken = decoded.nextToken
+            } catch {
+                logger.warning("Failed to decode inference profiles response: \(error)")
+                break
+            }
+
+        } while nextToken != nil
+
+        logger.debug("Total SYSTEM_DEFINED inference profiles fetched: \(allProfiles.count)")
+        return allProfiles
+    }
+
+    // MARK: - Fallback: ListFoundationModels
+
+    private func fetchFoundationModels() async throws -> [Model] {
+        let urlString = "https://\(signingClient.controlPlaneHost)/foundation-models?byProvider=Anthropic"
+        guard let url = URL(string: urlString) else {
+            throw ModelError.invalidURL(urlString)
+        }
+
+        var headers = HTTPHeaders()
+        headers.add(name: "Host", value: signingClient.controlPlaneHost)
+        headers.add(name: "Accept", value: "application/json")
+
+        let signedHeaders = try await signingClient.signRequest(
+            url: url,
+            method: .GET,
+            headers: headers,
+            body: nil
+        )
 
         var request = HTTPClientRequest(url: urlString)
         request.method = .GET
-        request.headers.add(name: "Accept", value: "application/json")
-
-        guard let signedHeaders = try? await signingClient.signRequest(
-            url: url, method: .GET, headers: request.headers, body: nil
-        ) else {
-            logger.trace("Failed to sign inference profiles request")
-            return [:]
-        }
         request.headers = signedHeaders
 
-        guard let response = try? await httpClient.execute(request, timeout: requestTimeout),
-              (200..<300).contains(response.status.code),
-              let body = try? await response.body.collect(upTo: 2 * 1024 * 1024),
-              let decoded = try? JSONDecoder().decode(ListInferenceProfilesResponse.self, from: body)
-        else {
-            logger.trace("Failed to fetch inference profiles")
-            return [:]
+        let response = try await httpClient.execute(request, timeout: requestTimeout)
+        guard (200..<300).contains(response.status.code) else {
+            throw ModelError.bedrockRequestFailed(Int(response.status.code))
         }
 
+        let body = try await response.body.collect(upTo: 1024 * 1024)
+        let decoded = try JSONDecoder().decode(ListFoundationModelsResponse.self, from: body)
+
+        var models: [Model] = []
         var mapping: [String: String] = [:]
-        for profile in decoded.inferenceProfileSummaries {
-            guard profile.status == "ACTIVE" else { continue }
-            guard profile.inferenceProfileId.contains("anthropic.") else { continue }
-            if let models = profile.models {
-                for model in models {
-                    if let modelId = extractModelIdFromArn(model.modelArn) {
-                        mapping[modelId] = profile.inferenceProfileId
-                    }
-                }
-            }
+
+        for summary in decoded.modelSummaries where summary.modelLifecycle?.status == "ACTIVE" {
+            let openAIId = translateModelId(summary.modelId)
+            let model = Model(
+                id: openAIId,
+                object: "model",
+                created: extractCreatedTimestamp(from: summary.modelId),
+                ownedBy: summary.providerName.lowercased()
+            )
+            models.append(model)
+            mapping[openAIId] = summary.modelId
         }
 
-        logger.trace("Fetched inference profiles", metadata: ["count": "\(mapping.count)"])
-        return mapping
+        models.sort { $0.created > $1.created }
+        await cache.set(models, mapping: mapping)
+        return models
     }
 
-    private func extractModelIdFromArn(_ arn: String) -> String? {
-        guard let lastSlash = arn.lastIndex(of: "/") else { return nil }
-        let modelId = String(arn[arn.index(after: lastSlash)...])
-        return modelId.isEmpty ? nil : modelId
-    }
-
-    // MARK: - Translation Helpers
+    // MARK: - Translation Helpers (used by fallback path)
 
     func translateModelId(_ bedrockId: String) -> String {
         var id = bedrockId
@@ -298,31 +371,18 @@ struct ModelsHandler<Signer: RequestSigning, Client: HTTPRequestSending>: Sendab
               (1970...2100).contains(year),
               (1...12).contains(month),
               (1...31).contains(day)
-        else {
-            return 0
-        }
+        else { return 0 }
 
         return utcTimestamp(year: year, month: month, day: day)
     }
 
-    /// Compute a Unix timestamp for a UTC date without Calendar/DateComponents.
-    /// Uses the standard days-since-epoch formula for the proleptic Gregorian calendar.
     private func utcTimestamp(year: Int, month: Int, day: Int) -> Int {
-        // Cumulative days before each month in a non-leap year (index 0 unused)
         let cumulativeDays = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
-
         let isLeapYear = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
         let leapAdjustment = (month > 2 && isLeapYear) ? 1 : 0
-
-        // Leap years between 1970 and year-1
-        let leapYearsBefore = { (y: Int) -> Int in
-            (y / 4) - (y / 100) + (y / 400)
-        }
-        let daysInPriorYears = 365 * (year - 1970)
-            + leapYearsBefore(year - 1) - leapYearsBefore(1969)
-
+        let leapYearsBefore = { (y: Int) -> Int in (y / 4) - (y / 100) + (y / 400) }
+        let daysInPriorYears = 365 * (year - 1970) + leapYearsBefore(year - 1) - leapYearsBefore(1969)
         let totalDays = daysInPriorYears + cumulativeDays[month] + day - 1 + leapAdjustment
-
         return totalDays * 86400
     }
 }

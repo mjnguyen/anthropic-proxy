@@ -6,7 +6,6 @@ import Foundation
 import Testing
 @testable import App
 
-/// Decode a JSON string into `[String: JSONValue]` for use as a request fixture.
 private func json(_ string: String) throws -> [String: JSONValue] {
     try JSONDecoder().decode([String: JSONValue].self, from: Data(string.utf8))
 }
@@ -30,16 +29,15 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        #expect(result.bedrockBody.anthropicVersion == "bedrock-2023-05-31")
         #expect(result.bedrockPath.contains("anthropic.claude-sonnet-4-5-20250514-v1:0"))
-        #expect(result.bedrockPath.hasSuffix("/invoke-with-response-stream"))
+        #expect(result.bedrockPath.hasSuffix("/converse-stream"))
         #expect(result.isStreaming == true)
         #expect(result.originalModel == "claude-sonnet-4-5-20250514")
     }
 
     // MARK: - System Message Extraction
 
-    @Test("System messages extracted to top-level system field")
+    @Test("System messages extracted to Converse system blocks")
     func testSystemMessageExtraction() throws {
         let request = try json("""
         {
@@ -53,14 +51,16 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        #expect(result.bedrockBody.system == "You are helpful.")
-        #expect(result.bedrockBody.messages.count == 1)
-        #expect(result.bedrockBody.messages[0].role == "user")
+        let system = try #require(result.converseBody.system)
+        #expect(system.count == 1)
+        #expect(system[0].text == "You are helpful.")
+        #expect(result.converseBody.messages.count == 1)
+        #expect(result.converseBody.messages[0].role == "user")
     }
 
     // MARK: - Multiple System Messages
 
-    @Test("Multiple system messages concatenated with newline")
+    @Test("Multiple system messages become multiple Converse system blocks")
     func testMultipleSystemMessages() throws {
         let request = try json("""
         {
@@ -75,12 +75,15 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        #expect(result.bedrockBody.system == "First instruction.\nSecond instruction.")
+        let system = try #require(result.converseBody.system)
+        #expect(system.count == 2)
+        #expect(system[0].text == "First instruction.")
+        #expect(system[1].text == "Second instruction.")
     }
 
     // MARK: - Content Normalization
 
-    @Test("String content normalized to array of content blocks")
+    @Test("String content normalized to Converse text block")
     func testContentNormalization() throws {
         let request = try json("""
         {
@@ -91,14 +94,13 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        let userMessage = result.bedrockBody.messages[0]
-        let expected = AnthropicContent.blocks([.text(TextBlock(text: "Hello"))])
-        #expect(userMessage.content == expected)
+        let userMessage = result.converseBody.messages[0]
+        #expect(userMessage.content == [ConverseContentBlock.text("Hello")])
     }
 
     // MARK: - Content Array Passthrough
 
-    @Test("Array content passes through as content blocks")
+    @Test("Array content passes through as Converse text blocks")
     func testContentArrayPassthrough() throws {
         let request = try json("""
         {
@@ -111,12 +113,11 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        let userMessage = result.bedrockBody.messages[0]
-        let expected = AnthropicContent.blocks([.text(TextBlock(text: "Hello"))])
-        #expect(userMessage.content == expected)
+        let userMessage = result.converseBody.messages[0]
+        #expect(userMessage.content == [ConverseContentBlock.text("Hello")])
     }
 
-    // MARK: - Anthropic Prefix Stripping
+    // MARK: - Anthropic Prefix Preserved
 
     @Test("anthropic/ prefix preserved in originalModel")
     func testAnthropicPrefixPreserved() throws {
@@ -145,7 +146,7 @@ struct RequestTranslatorTests {
         """)
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
-        #expect(result.bedrockBody.maxTokens == 8192)
+        #expect(result.converseBody.inferenceConfig?.maxTokens == 8192)
     }
 
     @Test("Explicit max_tokens is passed through")
@@ -159,7 +160,7 @@ struct RequestTranslatorTests {
         """)
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
-        #expect(result.bedrockBody.maxTokens == 1024)
+        #expect(result.converseBody.inferenceConfig?.maxTokens == 1024)
     }
 
     // MARK: - Stream Options
@@ -181,7 +182,7 @@ struct RequestTranslatorTests {
 
     // MARK: - Tool Translation
 
-    @Test("OpenAI tools translated to Anthropic format")
+    @Test("OpenAI tools translated to Converse ToolConfig")
     func testToolTranslation() throws {
         let request = try json("""
         {
@@ -205,13 +206,13 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        let tools = try #require(result.bedrockBody.tools)
-        #expect(tools.count == 1)
-        #expect(tools[0].name == "search")
-        #expect(tools[0].description == "Search the web")
+        let toolConfig = try #require(result.converseBody.toolConfig)
+        #expect(toolConfig.tools.count == 1)
+        #expect(toolConfig.tools[0].toolSpec.name == "search")
+        #expect(toolConfig.tools[0].toolSpec.description == "Search the web")
     }
 
-    @Test("Empty tools array results in nil tools")
+    @Test("Empty tools array results in nil toolConfig")
     func testEmptyToolsOmitted() throws {
         let request = try json("""
         {
@@ -222,7 +223,7 @@ struct RequestTranslatorTests {
         """)
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
-        #expect(result.bedrockBody.tools == nil)
+        #expect(result.converseBody.toolConfig == nil)
     }
 
     // MARK: - Tool Choice Translation
@@ -236,33 +237,27 @@ struct RequestTranslatorTests {
             "tools": [{"type": "function", "function": {"name": "myTool", "description": "A tool", "parameters": {"type": "object"}}}],
         """
 
-        // auto
         let autoResult = try RequestTranslator().translate(
             json(base + #""tool_choice": "auto"}"#), bedrockModelId: defaultBedrockModelId)
-        #expect(autoResult.bedrockBody.toolChoice?.type == "auto")
-        #expect(autoResult.bedrockBody.toolChoice?.name == nil)
+        #expect(autoResult.converseBody.toolConfig?.toolChoice == .auto)
 
-        // none
         let noneResult = try RequestTranslator().translate(
             json(base + #""tool_choice": "none"}"#), bedrockModelId: defaultBedrockModelId)
-        #expect(noneResult.bedrockBody.toolChoice == nil)
+        #expect(noneResult.converseBody.toolConfig?.toolChoice == nil)
 
-        // required → any
         let requiredResult = try RequestTranslator().translate(
             json(base + #""tool_choice": "required"}"#), bedrockModelId: defaultBedrockModelId)
-        #expect(requiredResult.bedrockBody.toolChoice?.type == "any")
+        #expect(requiredResult.converseBody.toolConfig?.toolChoice == .any)
 
-        // function → tool with name
         let fnResult = try RequestTranslator().translate(
             json(base + #""tool_choice": {"type": "function", "function": {"name": "myTool"}}}"#),
             bedrockModelId: defaultBedrockModelId)
-        #expect(fnResult.bedrockBody.toolChoice?.type == "tool")
-        #expect(fnResult.bedrockBody.toolChoice?.name == "myTool")
+        #expect(fnResult.converseBody.toolConfig?.toolChoice == .specific(name: "myTool"))
     }
 
     // MARK: - Stop Sequences
 
-    @Test("stop values translated to stop_sequences")
+    @Test("stop values translated to Converse stopSequences")
     func testStopToStopSequences() throws {
         let stringResult = try RequestTranslator().translate(json("""
         {
@@ -271,7 +266,7 @@ struct RequestTranslatorTests {
             "stop": "END"
         }
         """), bedrockModelId: defaultBedrockModelId)
-        #expect(stringResult.bedrockBody.stopSequences == ["END"])
+        #expect(stringResult.converseBody.inferenceConfig?.stopSequences == ["END"])
 
         let arrayResult = try RequestTranslator().translate(json("""
         {
@@ -280,12 +275,12 @@ struct RequestTranslatorTests {
             "stop": ["END", "STOP"]
         }
         """), bedrockModelId: defaultBedrockModelId)
-        #expect(arrayResult.bedrockBody.stopSequences == ["END", "STOP"])
+        #expect(arrayResult.converseBody.inferenceConfig?.stopSequences == ["END", "STOP"])
     }
 
     // MARK: - Non-Streaming Path
 
-    @Test("Non-streaming request uses /invoke path")
+    @Test("Non-streaming request uses /converse path")
     func testNonStreamingPath() throws {
         let request = try json("""
         {
@@ -297,8 +292,8 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        #expect(result.bedrockPath.hasSuffix("/invoke"))
-        #expect(!result.bedrockPath.contains("invoke-with-response-stream"))
+        #expect(result.bedrockPath.hasSuffix("/converse"))
+        #expect(!result.bedrockPath.contains("converse-stream"))
         #expect(result.isStreaming == false)
     }
 
@@ -317,8 +312,7 @@ struct RequestTranslatorTests {
         """)
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
-
-        #expect(result.bedrockBody.messages.count == 1)
+        #expect(result.converseBody.messages.count == 1)
         #expect(result.originalModel == "claude-sonnet-4-5-20250514")
     }
 
@@ -347,23 +341,18 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        #expect(result.bedrockBody.messages.count == 3)
-        let lastMessage = result.bedrockBody.messages[2]
+        #expect(result.converseBody.messages.count == 3)
+        let lastMessage = result.converseBody.messages[2]
         #expect(lastMessage.role == "user")
+        #expect(lastMessage.content.count == 2)
 
-        guard case .blocks(let blocks) = lastMessage.content else {
-            Issue.record("Expected .blocks content for merged tool results")
-            return
-        }
-        #expect(blocks.count == 2)
-
-        guard case .toolResult(let first) = blocks[0] else {
+        guard case .toolResult(let first) = lastMessage.content[0] else {
             Issue.record("Expected first block to be toolResult")
             return
         }
         #expect(first.toolUseId == "call_1")
 
-        guard case .toolResult(let second) = blocks[1] else {
+        guard case .toolResult(let second) = lastMessage.content[1] else {
             Issue.record("Expected second block to be toolResult")
             return
         }
@@ -394,18 +383,13 @@ struct RequestTranslatorTests {
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
 
-        let assistantMessage = result.bedrockBody.messages[1]
-        guard case .blocks(let blocks) = assistantMessage.content else {
-            Issue.record("Expected .blocks content for assistant message")
-            return
-        }
-
+        let assistantMessage = result.converseBody.messages[1]
         var hasText = false
         var hasToolUse = false
-        for block in blocks {
+        for block in assistantMessage.content {
             switch block {
-            case .text(let tb):
-                if tb.text == "Let me search for that" { hasText = true }
+            case .text(let t):
+                if t == "Let me search for that" { hasText = true }
             case .toolUse(let tu):
                 if tu.name == "search" { hasToolUse = true }
             default:
@@ -429,6 +413,6 @@ struct RequestTranslatorTests {
         """)
 
         let result = try RequestTranslator().translate(request, bedrockModelId: defaultBedrockModelId)
-        #expect(result.bedrockBody.maxTokens == 2048)
+        #expect(result.converseBody.inferenceConfig?.maxTokens == 2048)
     }
 }

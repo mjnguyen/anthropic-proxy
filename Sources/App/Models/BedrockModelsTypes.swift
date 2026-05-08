@@ -27,10 +27,12 @@ struct ModelLifecycle: Codable, Sendable {
 
 struct ListInferenceProfilesResponse: Codable, Sendable {
     var inferenceProfileSummaries: [InferenceProfileSummary]
+    var nextToken: String?
 }
 
 struct InferenceProfileSummary: Codable, Sendable {
     var inferenceProfileId: String
+    var inferenceProfileName: String?
     var models: [InferenceProfileModel]?
     var status: String?
     var type: String?
